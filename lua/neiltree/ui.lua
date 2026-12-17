@@ -372,8 +372,9 @@ local function show_help(st)
     km.collapse .. "  collapse directory",
     km.parent_dir .. "  jump to parent line, or up a dir if already at the top",
     km.cut .. "  cut (queue for move); also works in visual mode",
-    km.paste .. "  paste: move cut item(s) into dir under cursor",
+    km.paste .. "  paste: move cut item(s) into dir under cursor, else normal put",
     "dd  delete (expanded directories ask to apply immediately)",
+    "dd + p  move: same-name delete + create is saved as a move",
     km.refresh .. "  refresh from disk (discards unsaved edits)",
     ":w  save: create/rename/move/delete files to match the buffer",
     km.close .. " / <C-c>  close",
@@ -393,10 +394,19 @@ local function setup_keymaps(st)
     end
   end, opts)
 
+  -- Where there is nothing to expand/collapse (a file, an already
+  -- open/closed directory, a new line), fall back to the key's own motion,
+  -- so `h`/`l` still move the cursor left/right inside a name.
+  local function native(key)
+    vim.cmd("normal! " .. vim.v.count1 .. key)
+  end
+
   vim.keymap.set("n", km.expand, function()
     local node = actions.node_at_cursor(st)
-    if node then
+    if node and node.type == "directory" and not node.expanded then
       actions.expand(st, node)
+    elseif km.expand == "l" or km.expand == "h" then
+      native(km.expand)
     end
   end, opts)
 
@@ -404,6 +414,8 @@ local function setup_keymaps(st)
     local node = actions.node_at_cursor(st)
     if node and node.type == "directory" and node.expanded then
       actions.collapse(st, node)
+    elseif km.collapse == "h" or km.collapse == "l" then
+      native(km.collapse)
     end
   end, opts)
 
@@ -436,8 +448,14 @@ local function setup_keymaps(st)
     end
   end, opts)
 
+  -- With nothing queued by cut, `p` is Vim's own put, so `dd` a line and
+  -- `p` it under another directory works as a move (see diff.lua).
   vim.keymap.set("n", km.paste, function()
-    actions.paste(st)
+    if st.cut and #st.cut > 0 then
+      actions.paste(st)
+    else
+      vim.cmd(('normal! "%s%d%s'):format(vim.v.register, vim.v.count1, km.paste == "P" and "P" or "p"))
+    end
   end, opts)
 
   vim.keymap.set("n", km.refresh, function()
@@ -592,6 +610,28 @@ local function get_or_create_buffer(path, opts)
     buffer = bufnr,
     callback = function()
       M.auto_refresh(state.get(bufnr))
+    end,
+  })
+
+  -- Inline icons sit in front of the name, right where typing at the
+  -- start of a line happens - hide them all while inserting, and put them
+  -- back after the (new) indent of each line once done.
+  vim.api.nvim_create_autocmd("InsertEnter", {
+    buffer = bufnr,
+    callback = function()
+      local cur = state.get(bufnr)
+      if cur then
+        render.hide_icons(cur)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "InsertLeave", "TextChanged" }, {
+    buffer = bufnr,
+    callback = function()
+      local cur = state.get(bufnr)
+      if cur and vim.fn.mode() ~= "i" then
+        render.show_icons(cur)
+      end
     end,
   })
 

@@ -113,13 +113,10 @@ function M.goto_parent(st, node)
   return true
 end
 
---- Move (rename-across-directories) is inherently unrepresentable as a
---- plain text edit once the entry has to jump to a non-adjacent part of
---- the tree: cutting a line's text (by any means - dd, visual delete, ...)
---- is exactly what tells Neovim the underlying entry was deleted, so a
---- cut+paste in the buffer can never be told apart from delete+create.
---- Cut/paste is therefore its own explicit, immediate action instead of
---- something resolved by :w - `st.cut` holds the nodes queued for a move.
+--- Explicit, immediate move. A `dd` + `p` in the buffer loses the line's
+--- identity, so on `:w` it is only recognised as a move by pairing names
+--- (see diff.pair_moves); cut/paste instead knows exactly which entries it
+--- moves and applies right away - `st.cut` holds the nodes queued for it.
 function M.cut(st, nodes)
   st.cut = nodes
   vim.notify(("[neiltree] cut %d item(s) - move cursor to a target directory and paste"):format(#nodes))

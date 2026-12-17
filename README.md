@@ -10,9 +10,10 @@ edit files anywhere under the root, not just the top level.
   one directory.
 - **Expand subdirectories in place**, indented, in the same buffer - like
   netrw's tree mode, but editable.
-- **Cross-directory moves** are a dedicated cut/paste action (`x` / `p`,
-  works on a visual selection too), not something inferred from a text
-  diff - see "Why cut/paste is separate" below.
+- **Cross-directory moves**: `dd` a line and `p` it under another
+  directory, then `:w` - a deleted and a created entry with the same name
+  are saved as a move. Or use the immediate cut/paste action (`x` / `p`,
+  works on a visual selection too). See "Moving entries" below.
 - Every destructive save shows a confirmation prompt listing exactly what
   will be created/moved/deleted before touching disk.
 
@@ -73,11 +74,11 @@ vim.keymap.set("n", "<leader>N", "<cmd>Neiltree --reveal<cr>", { desc = "Reveal 
 | Key           | Action                                                     |
 |---------------|--------------------------------------------------------------|
 | `<CR>`        | Open file under cursor, or expand/collapse directory        |
-| `l`           | Expand directory under cursor                                |
-| `h`           | Collapse directory under cursor                               |
+| `l`           | Expand directory under cursor; otherwise move right          |
+| `h`           | Collapse directory under cursor; otherwise move left          |
 | `-`           | Jump to parent line, or go up (see below)                     |
 | `x`           | Cut (queue for move) - works on a visual line range too      |
-| `p`           | Paste: move cut item(s) into the directory under the cursor  |
+| `p`           | Paste: move cut item(s) into the directory under the cursor; with nothing cut, Vim's normal put |
 | `dd`          | Delete an entry; expanded directories ask to apply immediately |
 | `R`           | Refresh from disk (asks first if you have unsaved edits) - rarely needed, see auto-refresh |
 | `g?`          | Help                                                          |
@@ -258,8 +259,9 @@ commit subject.
 - **Reparent by dedent/indent**: changing a line's indentation to attach
   it under a *different* nearby directory (one already positioned
   correctly above it) is honored on save, as a rename.
-- **Move to an unrelated directory elsewhere in the tree**: use cut (`x`)
-  / paste (`p`) - see below for why.
+- **Move to an unrelated directory elsewhere in the tree**: `dd` the line,
+  `p` it under the target directory (fix its depth with `>>`/`<<` if
+  needed), then `:w`. Or use cut (`x`) / paste (`p`) - see below.
 - Depth is one literal tab character per level - `<Tab>` inserts a real
   tab in a neiltree buffer regardless of your global `expandtab`. Mixing
   in spaces for indentation is rejected on save.
@@ -267,20 +269,35 @@ commit subject.
   and `<C-u>` stop at the end of it instead of swallowing it - erasing a
   name to retype it can't silently reparent the entry. Dedent
   deliberately with `<BS>` or `<<`.
+- Icons are hidden while you are in insert mode, so they never sit in the
+  way of text typed at the start of a name; leaving insert mode puts them
+  back after each line's indent.
 
-### Why cut/paste is separate
+### Moving entries
 
-Neovim only tells a plugin "this text was deleted" when the underlying
-bytes are gone - it can't tell "I deleted this to retype it in place" apart
-from "I deleted this and I'm about to paste something unrelated a few
-lines down". So a cut-line-and-paste-elsewhere edit is indistinguishable,
-at save time, from delete-this-file-then-create-a-new-one-with-the-same-name
-- which would silently destroy the contents of anything but an empty file.
+Neovim only tells a plugin "this line was deleted" - a line put back with
+`p` is new text with no link to the entry it came from. On its own, then,
+`dd` + `p` reads as delete-this-file-then-create-a-new-empty-one, which
+would silently destroy the contents of anything but an empty file.
 
-Rather than get that wrong, moving to a non-adjacent part of the tree is
-its own explicit action (`x` / `p`) that runs immediately against the
-filesystem, the same way a file manager's cut/paste does, instead of being
-inferred from a buffer diff on `:w`.
+So on save, a deleted entry and a created entry with the same name and
+type are paired into one move instead, shown as `MOVE` in the
+confirmation:
+
+- `dd` + `p` under another directory moves the entry there (a directory
+  brings its contents along). Deleting a line and pasting it back in the
+  same place (or `dd` then `u`) changes nothing.
+- If a new line could stand for more than one deleted entry of that name,
+  the save is refused rather than guessed at - move them one at a time,
+  or use cut/paste.
+- `dd` on an *expanded* directory still opens the save confirmation right
+  away (see "Delete" above); to move one, collapse it first, or use
+  cut/paste.
+
+Cut (`x`) / paste (`p`) is the explicit alternative: it runs immediately
+against the filesystem, the same way a file manager's cut/paste does,
+instead of waiting for `:w`. While something is cut, `p` pastes it; with
+nothing cut, `p` is Vim's normal put.
 
 ## Known limitations
 

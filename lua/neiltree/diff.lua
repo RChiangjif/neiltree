@@ -23,6 +23,127 @@ local function has_visible_descendant(node, alive)
   return false
 end
 
+local function is_under(path, dir)
+  return path:sub(1, #dir + 1) == dir .. "/"
+end
+
+--- Pair "deleted here, created with the same name there" into moves.
+---
+--- `dd` + `p` (or any delete-then-put) loses a line's identity mark, so on
+--- its own it reads as delete-plus-create - which would replace the entry
+--- with an empty one. A deleted and a created entry with the same name and
+--- type are therefore saved as one move instead (shown as MOVE in the
+--- confirmation). A pasted directory block brings its pasted children with
+--- it: those lines describe entries the move already carries. Two deleted
+--- entries a created line could equally stand for are refused rather than
+--- guessed at.
+function M.pair_moves(deletes, creates)
+  local by_key = {}
+  for _, node in ipairs(deletes) do
+    local key = node.name .. (node.type == "directory" and "/" or "")
+    by_key[key] = by_key[key] or {}
+    table.insert(by_key[key], node)
+  end
+
+  local matched = {} -- deleted node -> true (moved, or carried by a move)
+  local carried_dirs = {} -- { old = <old dir path>, new = <new dir path> }
+  local moves, rest, errors = {}, {}, {}
+
+  local function carried_by(c)
+    for _, d in ipairs(carried_dirs) do
+      if is_under(c.path, d.new) then
+        return d
+      end
+    end
+  end
+
+  for _, c in ipairs(creates) do
+    local carrier = carried_by(c)
+    local consumed = false
+    if carrier then
+      -- A line inside a pasted directory block: it is the same entry the
+      -- directory move carries along if it was deleted from the old copy.
+      local old_path = carrier.old .. c.path:sub(#carrier.new + 1)
+      for _, node in ipairs(deletes) do
+        if node.path == old_path and (node.type == "directory") == c.is_dir then
+          matched[node] = true
+          consumed = true
+        end
+      end
+    else
+      local key = c.name .. (c.is_dir and "/" or "")
+      local candidates = {}
+      for _, node in ipairs(by_key[key] or {}) do
+        if not matched[node] then
+          table.insert(candidates, node)
+        end
+      end
+      if #candidates > 1 then
+        local paths = {}
+        for _, node in ipairs(candidates) do
+          table.insert(paths, node.path)
+        end
+        table.insert(
+          errors,
+          ("line %d: '%s' could be any of the deleted %s - move them one at a time, or use cut/paste"):format(
+            c.row,
+            c.name,
+            table.concat(paths, ", ")
+          )
+        )
+      elseif #candidates == 1 then
+        local node = candidates[1]
+        matched[node] = true
+        consumed = true
+        if node.path ~= c.path then
+          table.insert(moves, { node = node, old_path = node.path, new_path = c.path, is_dir = c.is_dir })
+        end
+        if c.is_dir then
+          table.insert(carried_dirs, { old = node.path, new = c.path })
+          -- Everything under it goes along with the move, pasted back or not.
+          for _, other in ipairs(deletes) do
+            if is_under(other.path, node.path) then
+              matched[other] = true
+            end
+          end
+        end
+      end
+    end
+    if not consumed then
+      table.insert(rest, c)
+    end
+  end
+
+  -- Children of a moved directory that were deleted and *not* pasted back
+  -- are still deleted - at their old path, before the move (apply.lua runs
+  -- deletes first).
+  local remaining = {}
+  for _, node in ipairs(deletes) do
+    local keep = not matched[node]
+    if matched[node] then
+      for _, d in ipairs(carried_dirs) do
+        if is_under(node.path, d.old) then
+          local new_path = d.new .. node.path:sub(#d.old + 1)
+          local pasted = false
+          for _, c in ipairs(creates) do
+            if c.path == new_path then
+              pasted = true
+            end
+          end
+          if not pasted then
+            keep = true
+          end
+        end
+      end
+    end
+    if keep then
+      table.insert(remaining, node)
+    end
+  end
+
+  return { deletes = remaining, creates = rest, moves = moves }, errors
+end
+
 --- Parse the current buffer state against `st`'s in-memory tree and compute
 --- the set of filesystem operations required to make disk match the
 --- buffer. Returns `ops, nil` on success, or `nil, errors` (a list of
@@ -63,6 +184,11 @@ function M.compute(st)
 
   if #errors > 0 then
     return nil, errors
+  end
+
+  -- Lines deleted inside a directory that was collapsed afterwards.
+  for node in pairs(st.hidden_deletes or {}) do
+    table.insert(deletes, node)
   end
 
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
@@ -113,7 +239,7 @@ function M.compute(st)
               end
             end
           else
-            table.insert(creates, { path = new_abspath, is_dir = is_dir })
+            table.insert(creates, { path = new_abspath, name = name, is_dir = is_dir, row = row })
           end
 
           table.insert(stack, { depth = depth, id = node and node.id or ("new:" .. row), new_abspath = new_abspath, is_dir = is_dir })
@@ -125,6 +251,14 @@ function M.compute(st)
   if #errors > 0 then
     return nil, errors
   end
+
+  local paired, pair_errors = M.pair_moves(deletes, creates)
+  if #pair_errors > 0 then
+    return nil, pair_errors
+  end
+  deletes = paired.deletes
+  creates = paired.creates
+  vim.list_extend(moves, paired.moves)
 
   -- A whole deleted subtree shows up as one delete per node it contained
   -- (each lost its own extmark independently). Collapse that down to just

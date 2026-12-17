@@ -60,30 +60,83 @@ function M.place_marks(st, node, row, text)
   })
   node.mark_id = mark_id
   st.mark_to_node[mark_id] = node
+  if st.hidden_deletes then
+    st.hidden_deletes[node] = nil
+  end
 
-  local name_col = node.depth
+  M.place_icon(st, node, row, text)
+end
+
+--- Put `node`'s icon on buffer line `row` (0-indexed) whose current text is
+--- `text`, right after the line's leading tabs - wherever editing has left
+--- them - replacing any icon the node already had.
+function M.place_icon(st, node, row, text)
+  local bufnr = st.bufnr
   local icon, icon_hl = icon_for(node)
-  if icon and icon ~= "" then
-    -- Same end_row/end_col/invalidate treatment as the identity mark above,
-    -- so the icon disappears together with the line instead of surviving
-    -- (with no range/invalidate, a plain point extmark just slides onto
-    -- whatever line ends up nearby when its line is deleted - by collapse
-    -- or by `dd` - which is what caused icons to "stack" on repeated
-    -- expand/collapse: every deleted child left its icon mark behind).
-    node.decor_mark_id = vim.api.nvim_buf_set_extmark(bufnr, st.ns, row, name_col, {
-      id = node.decor_mark_id,
-      end_row = row,
-      end_col = #text,
-      right_gravity = true,
-      end_right_gravity = true,
-      invalidate = true,
-      undo_restore = false,
-      virt_text = { { icon .. " ", icon_hl or "NeiltreeFileIcon" } },
-      virt_text_pos = "inline",
-    })
-  elseif node.decor_mark_id then
-    vim.api.nvim_buf_del_extmark(bufnr, st.ns, node.decor_mark_id)
-    node.decor_mark_id = nil
+  if st.icons_hidden or not icon or icon == "" then
+    if node.decor_mark_id then
+      vim.api.nvim_buf_del_extmark(bufnr, st.ns, node.decor_mark_id)
+      node.decor_mark_id = nil
+    end
+    return
+  end
+  local name_col = #(text:match("^\t*") or "")
+  -- Same end_row/end_col/invalidate treatment as the identity mark, so the
+  -- icon disappears together with the line instead of surviving (with no
+  -- range/invalidate, a plain point extmark just slides onto whatever line
+  -- ends up nearby when its line is deleted - by collapse or by `dd` -
+  -- which is what caused icons to "stack" on repeated expand/collapse).
+  -- right_gravity=false keeps text typed at the start of the name *after*
+  -- the icon instead of pushing the icon along in front of the cursor.
+  node.decor_mark_id = vim.api.nvim_buf_set_extmark(bufnr, st.ns, row, name_col, {
+    id = node.decor_mark_id,
+    end_row = row,
+    end_col = math.max(#text, name_col),
+    right_gravity = false,
+    end_right_gravity = true,
+    invalidate = true,
+    undo_restore = false,
+    virt_text = { { icon .. " ", icon_hl or "NeiltreeFileIcon" } },
+    virt_text_pos = "inline",
+  })
+end
+
+--- Every node whose line is still in the buffer, with its row (0-indexed).
+local function live_nodes(st)
+  local out = {}
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(st.bufnr, st.ns, 0, -1, {})) do
+    local node = st.mark_to_node[m[1]]
+    if node then
+      table.insert(out, { node = node, row = m[2] })
+    end
+  end
+  return out
+end
+
+--- Drop every icon - used while in insert mode, where an inline icon in
+--- front of the name gets in the way of typing at the start of the line.
+function M.hide_icons(st)
+  st.icons_hidden = true
+  for _, item in ipairs(live_nodes(st)) do
+    local node = item.node
+    if node.decor_mark_id then
+      vim.api.nvim_buf_del_extmark(st.bufnr, st.ns, node.decor_mark_id)
+      node.decor_mark_id = nil
+    end
+  end
+end
+
+--- (Re)place every icon right after its line's current indent: after
+--- insert mode, and after normal-mode edits (`p`, `>>`, ...) that may have
+--- shifted the text an icon was attached to.
+function M.show_icons(st)
+  st.icons_hidden = false
+  local lines = vim.api.nvim_buf_get_lines(st.bufnr, 0, -1, false)
+  for _, item in ipairs(live_nodes(st)) do
+    local text = lines[item.row + 1]
+    if text then
+      M.place_icon(st, item.node, item.row, text)
+    end
   end
 end
 
@@ -125,6 +178,7 @@ function M.full(st)
 
   vim.api.nvim_buf_clear_namespace(bufnr, st.ns, 0, -1)
   st.mark_to_node = {}
+  st.hidden_deletes = nil
 
   for row, node in ipairs(order) do
     M.place_marks(st, node, row - 1, lines[row])
@@ -173,7 +227,14 @@ function M.remove_descendants(st, node)
     for _, child in ipairs(n.children) do
       if child.mark_id then
         local pos = vim.api.nvim_buf_get_extmark_by_id(bufnr, st.ns, child.mark_id, {})
-        table.insert(rows, pos[1])
+        if pos[1] then
+          table.insert(rows, pos[1])
+        else
+          -- Its line was already deleted by the user: collapsing must not
+          -- forget that pending delete (nor a `dd` + `p` move of it).
+          st.hidden_deletes = st.hidden_deletes or {}
+          st.hidden_deletes[child] = true
+        end
         st.mark_to_node[child.mark_id] = nil
         child.mark_id = nil
         child.decor_mark_id = nil
@@ -199,24 +260,12 @@ end
 --- expanded state to flip the folder icon. The editable text never depends
 --- on `expanded`, so buffer text and the identity extmark are untouched.
 function M.update_decoration(st, node)
-  local bufnr = st.bufnr
-  local pos = vim.api.nvim_buf_get_extmark_by_id(bufnr, st.ns, node.mark_id, { details = true })
-  local row, end_col = pos[1], pos[3].end_col
-  local name_col = node.depth
-  local icon, icon_hl = icon_for(node)
-  if icon and icon ~= "" then
-    node.decor_mark_id = vim.api.nvim_buf_set_extmark(bufnr, st.ns, row, name_col, {
-      id = node.decor_mark_id,
-      end_row = row,
-      end_col = end_col,
-      right_gravity = true,
-      end_right_gravity = true,
-      invalidate = true,
-      undo_restore = false,
-      virt_text = { { icon .. " ", icon_hl or "NeiltreeFileIcon" } },
-      virt_text_pos = "inline",
-    })
+  local pos = vim.api.nvim_buf_get_extmark_by_id(st.bufnr, st.ns, node.mark_id, {})
+  if not pos[1] then
+    return
   end
+  local text = vim.api.nvim_buf_get_lines(st.bufnr, pos[1], pos[1] + 1, false)[1] or ""
+  M.place_icon(st, node, pos[1], text)
 end
 
 return M
